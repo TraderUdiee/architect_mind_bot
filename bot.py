@@ -79,7 +79,9 @@ def download_audio(link, chat_id):
     for f in os.listdir(WORK_DIR):
         if f.startswith(f"raw_{chat_id}"):
             os.remove(os.path.join(WORK_DIR, f))
-    out = gdown.download(link, raw, quiet=True, fuzzy=True)
+        m = re.search(r"/d/([\w-]+)|[?&]id=([\w-]+)", link)
+    file_id = m.group(1) or m.group(2)
+    out = gdown.download(id=file_id, output=raw, quiet=True)
     if not out or not os.path.exists(out):
         raise RuntimeError("Could not download the file. Check that the link is set to 'Anyone with the link'.")
     final = audio_path(chat_id)
