@@ -79,11 +79,13 @@ def download_audio(link, chat_id):
     for f in os.listdir(WORK_DIR):
         if f.startswith(f"raw_{chat_id}"):
             os.remove(os.path.join(WORK_DIR, f))
-            id_match = re.search(r"/d/([\w-]+)|[?&]id=([\w-]+)", link)
-            file_id = id_match.group(1) or id_match.group(2)
-            out = gdown.download(id=file_id, output=raw, quiet=True)
+    id_match = re.search(r"/d/([\w-]+)|[?&]id=([\w-]+)", link)
+    if not id_match:
+        raise RuntimeError("That does not look like a Google Drive file link.")
+    file_id = id_match.group(1) or id_match.group(2)
+    out = gdown.download(id=file_id, output=raw, quiet=True)
     if not out or not os.path.exists(out):
-        raise RuntimeError("Could not download the file. Check that the link is set to 'Anyone with the link'.")
+        raise RuntimeError("Could not download the file. Check that the link is set to Anyone with the link.")
     final = audio_path(chat_id)
     subprocess.run(
         ["ffmpeg", "-y", "-i", out, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", final],
