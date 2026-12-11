@@ -5,6 +5,7 @@ import base64
 import shutil
 import subprocess
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import gdown
@@ -14,8 +15,9 @@ from telegram.ext import Application, MessageHandler, ContextTypes, filters
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"]
+VERSION = "v3"  # shows in the bot's reply, so you know the new code is live
 MODEL = "openai/whisper-large-v3-turbo"
-CHUNK_SECONDS = 300
+CHUNK_SECONDS = 120
 WORK_DIR = "/tmp/amwork"
 STATE_FILE = os.path.join(WORK_DIR, "state.json")
 os.makedirs(WORK_DIR, exist_ok=True)
@@ -30,6 +32,10 @@ class Ping(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"ok")
+
+    def do_HEAD(self):  # some uptime monitors only send HEAD
+        self.send_response(200)
+        self.end_headers()
 
     def log_message(self, *args):
         pass
@@ -73,6 +79,22 @@ def fmt(secs):
     return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+# ---------- helpers ----------
+def run_ffmpeg(args):
+    result = subprocess.run(["ffmpeg", "-y", *args], capture_output=True, text=True, errors="replace")
+    if result.returncode != 0:
+        raise RuntimeError("ffmpeg failed: " + result.stderr[-500:])
+
+
+async def report_error(update, error):
+    traceback.print_exc()  # full details go to the Render logs
+    where = traceback.extract_tb(error.__traceback__)[-1]
+    await update.message.reply_text(
+        f"Something went wrong ({VERSION}): {type(error).__name__} in {where.name}, "
+        f"line {where.lineno}: {str(error)[:1000]}"
+    )
+
+
 # ---------- download ----------
 def download_audio(link, chat_id):
     raw = os.path.join(WORK_DIR, f"raw_{chat_id}")
@@ -83,15 +105,12 @@ def download_audio(link, chat_id):
     if not id_match:
         raise RuntimeError("That does not look like a Google Drive file link.")
     file_id = id_match.group(1) or id_match.group(2)
-    out = gdown.download(id=file_id, output=raw, quiet=True)
-    if not out or not os.path.exists(out):
+    downloaded = gdown.download(id=file_id, output=raw, quiet=True)
+    if not downloaded or not os.path.exists(downloaded):
         raise RuntimeError("Could not download the file. Check that the link is set to Anyone with the link.")
     final = audio_path(chat_id)
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", out, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", final],
-        check=True, capture_output=True,
-    )
-    os.remove(out)
+    run_ffmpeg(["-i", downloaded, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", final])
+    os.remove(downloaded)
     return final
 
 
@@ -118,11 +137,8 @@ def transcribe_full(audio, chat_id):
     chunk_dir = os.path.join(WORK_DIR, f"chunks_{chat_id}")
     shutil.rmtree(chunk_dir, ignore_errors=True)
     os.makedirs(chunk_dir)
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", audio, "-f", "segment", "-segment_time", str(CHUNK_SECONDS),
-         "-c", "copy", os.path.join(chunk_dir, "c_%03d.mp3")],
-        check=True, capture_output=True,
-    )
+    run_ffmpeg(["-i", audio, "-f", "segment", "-segment_time", str(CHUNK_SECONDS),
+                "-c", "copy", os.path.join(chunk_dir, "c_%03d.mp3")])
     lines = []
     total = 0.0
     files = sorted(os.listdir(chunk_dir))
@@ -157,23 +173,23 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     link = m.group(0)
     chat_id = str(update.effective_chat.id)
-    await update.message.reply_text("Got it. Downloading and transcribing, this can take a few minutes.")
+    await update.message.reply_text(f"Got it ({VERSION}). Downloading and transcribing, this can take a few minutes.")
     try:
         audio = download_audio(link, chat_id)
         state = load_state()
         state[chat_id] = link
         save_state(state)
         transcript, cost = transcribe_full(audio, chat_id)
-        out = os.path.join(WORK_DIR, f"transcript_{chat_id}.txt")
-        with open(out, "w", encoding="utf-8") as f:
+        transcript_file = os.path.join(WORK_DIR, f"transcript_{chat_id}.txt")
+        with open(transcript_file, "w", encoding="utf-8") as f:
             f.write(transcript)
-        with open(out, "rb") as f:
+        with open(transcript_file, "rb") as f:
             await update.message.reply_document(
                 f, filename="transcript.txt",
                 caption=f"Done. Cost about ${cost:.4f}. Send clip commands like:\nclip 02:15 03:40 hook one",
             )
     except Exception as e:
-        await update.message.reply_text(f"Something went wrong: {e}")
+        await report_error(update, e)
 
 
 async def handle_clip(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -186,7 +202,7 @@ async def handle_clip(update: Update, context: ContextTypes.DEFAULT_TYPE):
             line = line[4:].strip()
         times = TIME_RE.findall(line)
         if len(times) >= 2:
-            label = TIME_RE.sub("", line).replace("to", "").replace("-", "").strip()
+            label = re.sub(r"\bto\b|-", "", TIME_RE.sub("", line)).strip()
             jobs.append((to_seconds(times[0]), to_seconds(times[1]), label))
     if not jobs:
         await update.message.reply_text("I could not read any ranges. Example:\nclip 02:15 03:40 hook one")
@@ -206,17 +222,14 @@ async def handle_clip(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(f"Range {n}: end must be after start.")
                 continue
             name = re.sub(r"[^A-Za-z0-9_-]+", "_", label) if label else f"clip_{n}"
-            out = os.path.join(WORK_DIR, f"{name}_{n}.mp3")
-            subprocess.run(
-                ["ffmpeg", "-y", "-ss", str(start), "-to", str(end), "-i", audio, "-c", "copy", out],
-                check=True, capture_output=True,
-            )
-            with open(out, "rb") as f:
-                await update.message.reply_audio(f, filename=os.path.basename(out),
+            clip_file = os.path.join(WORK_DIR, f"{name}_{n}.mp3")
+            run_ffmpeg(["-ss", str(start), "-to", str(end), "-i", audio, "-c", "copy", clip_file])
+            with open(clip_file, "rb") as f:
+                await update.message.reply_audio(f, filename=os.path.basename(clip_file),
                                                  caption=f"{fmt(start)} to {fmt(end)}")
-            os.remove(out)
+            os.remove(clip_file)
     except Exception as e:
-        await update.message.reply_text(f"Something went wrong: {e}")
+        await report_error(update, e)
 
 
 async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
