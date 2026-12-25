@@ -10,12 +10,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import gdown
 import requests
-from telegram import Update
-from telegram.ext import Application, MessageHandler, ContextTypes, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import Application, CallbackQueryHandler, MessageHandler, ContextTypes, filters
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"]
-VERSION = "v4"  # shows in the bot's reply, so you know the new code is live
+VERSION = "v5"  # shows in the bot's reply, so you know the new code is live
 MODEL = "openai/whisper-large-v3-turbo"
 CHUNK_SECONDS = 120
 MAX_TELEGRAM_BYTES = 20 * 1024 * 1024  # Telegram bots cannot download bigger files
@@ -190,14 +190,64 @@ async def transcribe_and_send(update, audio, chat_id, source):
     if not transcript.strip():
         await update.message.reply_text("I did not hear any words in that audio.")
         return
-    transcript_file = os.path.join(WORK_DIR, f"transcript_{chat_id}.txt")
-    with open(transcript_file, "w", encoding="utf-8") as f:
+    # One file per request, so an older button still gives its own transcript
+    job = str(update.message.message_id)
+    with open(transcript_path(chat_id, job), "w", encoding="utf-8") as f:
         f.write(transcript)
-    with open(transcript_file, "rb") as f:
-        await update.message.reply_document(
-            f, filename="transcript.txt",
-            caption=f"Done. Cost about ${cost:.4f}. Send clip commands like:\nclip 02:15 03:40 hook one",
-        )
+    buttons = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Telegram message", callback_data=f"t:msg:{job}"),
+        InlineKeyboardButton(".txt file", callback_data=f"t:txt:{job}"),
+    ]])
+    await update.message.reply_text(
+        f"Done. Cost about ${cost:.4f}. How do you want the transcript?", reply_markup=buttons
+    )
+
+
+def transcript_path(chat_id, job):
+    return os.path.join(WORK_DIR, f"transcript_{chat_id}_{job}.txt")
+
+
+def split_text(text, limit=4000):
+    """Telegram messages hold about 4,096 characters, so long transcripts are split."""
+    parts, current = [], ""
+    for line in text.splitlines():
+        while len(line) > limit:
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if current and len(current) + len(line) + 1 > limit:
+            parts.append(current)
+            current = ""
+        current = f"{current}\n{line}" if current else line
+    if current:
+        parts.append(current)
+    return parts
+
+
+async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    _, kind, job = query.data.split(":")
+    path = transcript_path(str(query.message.chat.id), job)
+    try:
+        if not os.path.exists(path):
+            await query.message.reply_text("That transcript is no longer saved. Send the audio again.")
+            return
+        if kind == "txt":
+            with open(path, "rb") as f:
+                await query.message.reply_document(
+                    f, filename="transcript.txt",
+                    caption="Send clip commands like:\nclip 02:15 03:40 hook one",
+                )
+        else:
+            with open(path, encoding="utf-8") as f:
+                for part in split_text(f.read()):
+                    await query.message.reply_text(part)
+    except Exception:
+        traceback.print_exc()
+        await query.message.reply_text("I could not send the transcript. Tap the button again.")
 
 
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -294,6 +344,7 @@ def main():
     threading.Thread(target=run_server, daemon=True).start()
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, router))
+    app.add_handler(CallbackQueryHandler(handle_choice, pattern=r"^t:"))
     app.add_handler(MessageHandler(
         filters.VOICE | filters.AUDIO | filters.VIDEO | filters.VIDEO_NOTE
         | filters.Document.AUDIO | filters.Document.VIDEO,
