@@ -15,9 +15,10 @@ from telegram.ext import Application, MessageHandler, ContextTypes, filters
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 OPENROUTER_API_KEY = os.environ["OPENROUTER_API_KEY"]
-VERSION = "v3"  # shows in the bot's reply, so you know the new code is live
+VERSION = "v4"  # shows in the bot's reply, so you know the new code is live
 MODEL = "openai/whisper-large-v3-turbo"
 CHUNK_SECONDS = 120
+MAX_TELEGRAM_BYTES = 20 * 1024 * 1024  # Telegram bots cannot download bigger files
 WORK_DIR = "/tmp/amwork"
 STATE_FILE = os.path.join(WORK_DIR, "state.json")
 os.makedirs(WORK_DIR, exist_ok=True)
@@ -96,11 +97,22 @@ async def report_error(update, error):
 
 
 # ---------- download ----------
-def download_audio(link, chat_id):
-    raw = os.path.join(WORK_DIR, f"raw_{chat_id}")
+def clear_raw(chat_id):
     for f in os.listdir(WORK_DIR):
         if f.startswith(f"raw_{chat_id}"):
             os.remove(os.path.join(WORK_DIR, f))
+    return os.path.join(WORK_DIR, f"raw_{chat_id}")
+
+
+def convert_audio(downloaded, chat_id):
+    final = audio_path(chat_id)
+    run_ffmpeg(["-i", downloaded, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", final])
+    os.remove(downloaded)
+    return final
+
+
+def download_audio(link, chat_id):
+    raw = clear_raw(chat_id)
     id_match = re.search(r"/d/([\w-]+)|[?&]id=([\w-]+)", link)
     if not id_match:
         raise RuntimeError("That does not look like a Google Drive file link.")
@@ -108,10 +120,14 @@ def download_audio(link, chat_id):
     downloaded = gdown.download(id=file_id, output=raw, quiet=True)
     if not downloaded or not os.path.exists(downloaded):
         raise RuntimeError("Could not download the file. Check that the link is set to Anyone with the link.")
-    final = audio_path(chat_id)
-    run_ffmpeg(["-i", downloaded, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", final])
-    os.remove(downloaded)
-    return final
+    return convert_audio(downloaded, chat_id)
+
+
+async def download_telegram(bot, file_id, chat_id):
+    raw = clear_raw(chat_id)
+    tg_file = await bot.get_file(file_id)
+    await tg_file.download_to_drive(raw)
+    return convert_audio(raw, chat_id)
 
 
 # ---------- transcription ----------
@@ -166,6 +182,24 @@ def transcribe_full(audio, chat_id):
 
 
 # ---------- Telegram handlers ----------
+async def transcribe_and_send(update, audio, chat_id, source):
+    state = load_state()
+    state[chat_id] = source  # a Drive link, or {"file_id": ...} for Telegram audio
+    save_state(state)
+    transcript, cost = transcribe_full(audio, chat_id)
+    if not transcript.strip():
+        await update.message.reply_text("I did not hear any words in that audio.")
+        return
+    transcript_file = os.path.join(WORK_DIR, f"transcript_{chat_id}.txt")
+    with open(transcript_file, "w", encoding="utf-8") as f:
+        f.write(transcript)
+    with open(transcript_file, "rb") as f:
+        await update.message.reply_document(
+            f, filename="transcript.txt",
+            caption=f"Done. Cost about ${cost:.4f}. Send clip commands like:\nclip 02:15 03:40 hook one",
+        )
+
+
 async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text or ""
     m = DRIVE_RE.search(text)
@@ -176,18 +210,28 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Got it ({VERSION}). Downloading and transcribing, this can take a few minutes.")
     try:
         audio = download_audio(link, chat_id)
-        state = load_state()
-        state[chat_id] = link
-        save_state(state)
-        transcript, cost = transcribe_full(audio, chat_id)
-        transcript_file = os.path.join(WORK_DIR, f"transcript_{chat_id}.txt")
-        with open(transcript_file, "w", encoding="utf-8") as f:
-            f.write(transcript)
-        with open(transcript_file, "rb") as f:
-            await update.message.reply_document(
-                f, filename="transcript.txt",
-                caption=f"Done. Cost about ${cost:.4f}. Send clip commands like:\nclip 02:15 03:40 hook one",
-            )
+        await transcribe_and_send(update, audio, chat_id, link)
+    except Exception as e:
+        await report_error(update, e)
+
+
+async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Voice notes, audio files, videos and audio/video sent as documents."""
+    msg = update.message
+    media = msg.voice or msg.audio or msg.video or msg.video_note or msg.document
+    if not media:
+        return
+    if (media.file_size or 0) > MAX_TELEGRAM_BYTES:
+        await msg.reply_text(
+            "That file is over 20 MB, the most a Telegram bot can download. "
+            "Put it on Google Drive and send me the link."
+        )
+        return
+    chat_id = str(update.effective_chat.id)
+    await msg.reply_text(f"Got it ({VERSION}). Transcribing now.")
+    try:
+        audio = await download_telegram(context.bot, media.file_id, chat_id)
+        await transcribe_and_send(update, audio, chat_id, {"file_id": media.file_id})
     except Exception as e:
         await report_error(update, e)
 
@@ -211,12 +255,15 @@ async def handle_clip(update: Update, context: ContextTypes.DEFAULT_TYPE):
         audio = audio_path(chat_id)
         if not os.path.exists(audio):
             state = load_state()
-            link = state.get(chat_id)
-            if not link:
-                await update.message.reply_text("I have no audio saved. Send the Drive link again first.")
+            source = state.get(chat_id)
+            if not source:
+                await update.message.reply_text("I have no audio saved. Send the audio or Drive link again first.")
                 return
             await update.message.reply_text("Re-fetching the audio first, one moment.")
-            audio = download_audio(link, chat_id)
+            if isinstance(source, dict):
+                audio = await download_telegram(context.bot, source["file_id"], chat_id)
+            else:
+                audio = download_audio(source, chat_id)
         for n, (start, end, label) in enumerate(jobs, 1):
             if end <= start:
                 await update.message.reply_text(f"Range {n}: end must be after start.")
@@ -239,13 +286,19 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif text.lower().startswith("clip") or TIME_RE.search(text):
         await handle_clip(update, context)
     else:
-        await update.message.reply_text("Send a Google Drive link to transcribe, or a clip command like: clip 02:15 03:40")
+        await update.message.reply_text("Send a voice note, an audio or video file, or a Google Drive link to transcribe. "
+            "For a clip, send: clip 02:15 03:40")
 
 
 def main():
     threading.Thread(target=run_server, daemon=True).start()
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, router))
+    app.add_handler(MessageHandler(
+        filters.VOICE | filters.AUDIO | filters.VIDEO | filters.VIDEO_NOTE
+        | filters.Document.AUDIO | filters.Document.VIDEO,
+        handle_media,
+    ))
     app.run_polling()
 
 
